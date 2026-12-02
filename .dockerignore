@@ -1,0 +1,21 @@
+# Dependencies & build output — reinstalled/rebuilt inside the image
+node_modules
+dist
+
+# Env files & keys — secrets come from the runtime environment, never baked into the image
+.env
+.env.*
+configs/.env.*
+keys
+
+# VCS / editor / logs / coverage
+.git
+.gitignore
+*.log
+coverage
+.vscode
+.idea
+
+# Docker
+Dockerfile*
+.dockerignore

@@ -1,0 +1,569 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ───────────────────────────────────────────────
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  BLOCKED
+
+  @@map("user_status")
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  INACTIVE
+
+  @@map("organization_status")
+}
+
+enum DeviceStatus {
+  PENDING_ENROLLMENT // enrollment token issued, phone not scanned yet
+  PROVISIONING
+  ACTIVE
+  DISABLED
+  LOST
+  DELETED // wiped / released — kept for history
+
+  @@map("device_status")
+}
+
+/// Who controls the device: Google's Android Device Policy app (AMAPI) or our own Manush Shield agent.
+enum DeviceProvider {
+  AMAPI
+  AGENT
+
+  @@map("device_provider")
+}
+
+enum EnrollmentTokenStatus {
+  ACTIVE
+  USED
+  REVOKED
+  EXPIRED
+
+  @@map("enrollment_token_status")
+}
+
+enum AppInstallType {
+  FORCE_INSTALLED // installed automatically, cannot be removed
+  AVAILABLE // user may install it from managed Play
+  BLOCKED // cannot be installed / is removed
+  PREINSTALLED // installed automatically, user may remove
+  REQUIRED_FOR_SETUP // must install before setup completes
+  KIOSK // single-app kiosk
+
+  @@map("app_install_type")
+}
+
+enum AppAutoUpdateMode {
+  AUTO_UPDATE_DEFAULT
+  AUTO_UPDATE_POSTPONED
+  AUTO_UPDATE_HIGH_PRIORITY
+
+  @@map("app_auto_update_mode")
+}
+
+enum PermissionPolicy {
+  PROMPT
+  GRANT
+  DENY
+
+  @@map("permission_policy")
+}
+
+enum DeviceCommandType {
+  LOCK
+  REBOOT
+  RESET_PASSWORD
+  START_LOST_MODE
+  STOP_LOST_MODE
+  CLEAR_APP_DATA
+  WIPE // agent devices only — AMAPI wipes through devices.delete
+
+  @@map("device_command_type")
+}
+
+enum DeviceCommandStatus {
+  PENDING // AMAPI: sent to Google · AGENT: queued until the agent's next check-in
+  SUCCEEDED
+  FAILED
+
+  @@map("device_command_status")
+}
+
+enum SecurityEventType {
+  MOCK_LOCATION // field app saw a mocked location
+  DEV_OPTIONS_ENABLED // developer options found ON
+  INTEGRITY_FAILED // Play Integrity verdict failed
+  IMPOSSIBLE_SPEED // server-side plausibility check
+  DEVICE_COMPROMISED // AMAPI securityPosture != SECURE
+  APP_TAMPERED // field app signature / install source wrong
+  OTHER
+
+  @@map("security_event_type")
+}
+
+enum SecurityEventSource {
+  FIELD_APP
+  SERVER
+  AMAPI
+  AGENT
+
+  @@map("security_event_source")
+}
+
+enum SecurityEventSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+
+  @@map("security_event_severity")
+}
+
+enum SecurityAction {
+  NONE
+  ALERTED
+  QUARANTINED
+  LOCKED
+
+  @@map("security_action")
+}
+
+// ─── Auth & Users ────────────────────────────────────────
+
+model Roles {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  name        String  @unique // SUPER_ADMIN | ORG_ADMIN | OPERATOR | VIEWER
+  title       String?
+  description String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  users Users[]
+
+  @@map("roles")
+}
+
+model Users {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  email    String  @unique
+  phone    String? @unique
+  name     String?
+  password String
+
+  status UserStatus @default(ACTIVE)
+
+  loginAttempts Int       @default(0) @map("login_attempts")
+  lastLoginAt   DateTime? @map("last_login_at")
+
+  roleId   Int   @map("role_id")
+  roleInfo Roles @relation(fields: [roleId], references: [id])
+
+  // null = platform-level user (SUPER_ADMIN) who can act on every organization
+  orgId   Int?           @map("org_id")
+  orgInfo Organizations? @relation(fields: [orgId], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  actionLogs              ActionLogs[]
+  createdEnrollmentTokens EnrollmentTokens[] @relation(name: "enrollmentTokenCreatedBy")
+  issuedCommands          DeviceCommands[]   @relation(name: "deviceCommandIssuedBy")
+  resolvedSecurityEvents  SecurityEvents[]   @relation(name: "securityEventResolvedBy")
+
+  @@index([orgId, status])
+  @@index([roleId])
+  @@map("users")
+}
+
+model ActionLogs {
+  id             Int     @id @default(autoincrement())
+  referenceId    Int?    @map("reference_id")
+  referenceType  String? @map("reference_type")
+  action         String
+  context        String
+  description    String?
+  additionalInfo Json?   @map("additional_info")
+
+  userId   Int?   @map("issuer_id")
+  userInfo Users? @relation(fields: [userId], references: [id])
+
+  orgId Int? @map("org_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([orgId, createdAt])
+  @@index([referenceType, referenceId])
+  @@map("action_logs")
+}
+
+// ─── Tenancy / Android Enterprise ────────────────────────
+
+model Organizations {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  name         String
+  contactEmail String?            @map("contact_email")
+  status       OrganizationStatus @default(ACTIVE)
+
+  // Android Management API binding — "enterprises/LC0xxxxx"
+  amapiEnterpriseName   String?   @unique @map("amapi_enterprise_name")
+  amapiSignupUrlName    String?   @map("amapi_signup_url_name")
+  enterpriseDisplayName String?   @map("enterprise_display_name")
+  enterpriseConnectedAt DateTime? @map("enterprise_connected_at")
+  pubsubConfiguredAt    DateTime? @map("pubsub_configured_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  users            Users[]
+  policies         Policies[]
+  managedApps      ManagedApps[]
+  devices          Devices[]
+  enrollmentTokens EnrollmentTokens[]
+  securityEvents   SecurityEvents[]
+
+  @@map("organizations")
+}
+
+// ─── Apps & Policies ─────────────────────────────────────
+
+/// Org-level app catalog. One row per package the org manages.
+model ManagedApps {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  orgId   Int           @map("org_id")
+  orgInfo Organizations @relation(fields: [orgId], references: [id])
+
+  packageName String  @map("package_name")
+  title       String
+  isFieldApp  Boolean @default(false) @map("is_field_app") // receives device credentials via managed config
+  isActive    Boolean @default(true) @map("is_active")
+  notes       String?
+
+  // Devices running an older versionCode are force-updated (AMAPI minimumVersionCode).
+  minimumVersionCode Int? @map("minimum_version_code")
+
+  // AGENT devices: the agent downloads and silently installs this APK (AMAPI uses managed Google Play instead).
+  apkUrl         String? @map("apk_url")
+  apkVersionCode Int?    @map("apk_version_code") // versionCode inside apkUrl — agent updates installs older than this
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  policyApps PolicyApps[]
+
+  @@unique([orgId, packageName])
+  @@map("managed_apps")
+}
+
+/// Policy TEMPLATE. Stored in our own provider-neutral format (`config`),
+/// compiled into one AMAPI policy per device (enterprises/x/policies/d-<deviceUid>).
+model Policies {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  orgId   Int           @map("org_id")
+  orgInfo Organizations @relation(fields: [orgId], references: [id])
+
+  name        String
+  description String?
+  isDefault   Boolean @default(false) @map("is_default")
+  config      Json // PolicyConfigDto — see modules/policies/dto/policy-config.dto.ts
+  version     Int     @default(1) // bumped on every config/app change
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  apps             PolicyApps[]
+  devices          Devices[]
+  enrollmentTokens EnrollmentTokens[]
+
+  @@unique([orgId, name])
+  @@map("policies")
+}
+
+model PolicyApps {
+  id Int @id @default(autoincrement())
+
+  policyId   Int      @map("policy_id")
+  policyInfo Policies @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  managedAppId   Int         @map("managed_app_id")
+  managedAppInfo ManagedApps @relation(fields: [managedAppId], references: [id])
+
+  installType             AppInstallType    @default(AVAILABLE) @map("install_type")
+  autoUpdateMode          AppAutoUpdateMode @default(AUTO_UPDATE_DEFAULT) @map("auto_update_mode")
+  defaultPermissionPolicy PermissionPolicy? @map("default_permission_policy")
+  // [{ permission: "android.permission.CAMERA", policy: "GRANT" }]
+  permissionGrants        Json?             @map("permission_grants")
+  managedConfiguration    Json?             @map("managed_configuration")
+  userControlDisallowed   Boolean           @default(false) @map("user_control_disallowed") // blocks force-stop / clear data
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([policyId, managedAppId])
+  @@map("policy_apps")
+}
+
+// ─── Devices ─────────────────────────────────────────────
+
+model Devices {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  orgId   Int           @map("org_id")
+  orgInfo Organizations @relation(fields: [orgId], references: [id])
+
+  policyId   Int?      @map("policy_id")
+  policyInfo Policies? @relation(fields: [policyId], references: [id])
+
+  status   DeviceStatus   @default(PENDING_ENROLLMENT)
+  provider DeviceProvider @default(AMAPI)
+
+  // Who carries it
+  label        String?
+  assignedTo   String? @map("assigned_to")
+  employeeCode String? @map("employee_code")
+
+  // AMAPI identity
+  amapiName       String? @unique @map("amapi_name") // enterprises/x/devices/y
+  amapiPolicyName String? @map("amapi_policy_name") // enterprises/x/policies/d-<uid>
+  managementMode  String? @map("management_mode") // AMAPI: DEVICE_OWNER | PROFILE_OWNER · AGENT: FULLY_MANAGED | WORK_PROFILE
+
+  // Manush Shield agent (provider = AGENT)
+  agentVersionName String?   @map("agent_version_name")
+  agentVersionCode Int?      @map("agent_version_code")
+  pushToken        String?   @map("push_token") // FCM token, when push is configured
+  lastCheckinAt    DateTime? @map("last_checkin_at")
+  agentState       Json?     @map("agent_state") // last compliance snapshot (dev options, adb, location…)
+
+  // Field-app credentials (delivered through managed configuration)
+  deviceSecretEnc String @map("device_secret_enc") // AES-256-GCM, see common/utils/crypto.util.ts
+
+  // Hardware / software
+  serialNumber       String? @map("serial_number")
+  imei               String?
+  brand              String?
+  manufacturer       String?
+  model              String?
+  androidVersion     String? @map("android_version")
+  apiLevel           Int?    @map("api_level")
+  securityPatchLevel String? @map("security_patch_level")
+  batteryLevel       Float?  @map("battery_level")
+  hardwareInfo       Json?   @map("hardware_info")
+  softwareInfo       Json?   @map("software_info")
+  networkInfo        Json?   @map("network_info")
+
+  // Policy sync / compliance
+  desiredPolicyVersion Int?      @map("desired_policy_version") // version Google returned on last patch
+  appliedPolicyVersion Int?      @map("applied_policy_version") // version the device reports
+  policyCompliant      Boolean?  @map("policy_compliant")
+  nonComplianceDetails Json?     @map("non_compliance_details")
+  devicePosture        String?   @map("device_posture") // SECURE | AT_RISK | POTENTIALLY_COMPROMISED
+  lastPolicyPushAt     DateTime? @map("last_policy_push_at")
+  lastPolicySyncAt     DateTime? @map("last_policy_sync_at")
+  lastStatusReportAt   DateTime? @map("last_status_report_at")
+  enrolledAt           DateTime? @map("enrolled_at")
+
+  // Field app
+  fieldAppVersionCode Int?      @map("field_app_version_code")
+  fieldAppVersionName String?   @map("field_app_version_name")
+  lastLatitude        Float?    @map("last_latitude")
+  lastLongitude       Float?    @map("last_longitude")
+  lastLocationAt      DateTime? @map("last_location_at")
+  lastIntegrityAt     DateTime? @map("last_integrity_at")
+  lastIntegrityPassed Boolean?  @map("last_integrity_passed")
+
+  // Test / development phone: events are recorded but never trigger automatic
+  // quarantine or lock, and developer options are not treated as a spoofing signal.
+  isTestDevice Boolean @default(false) @map("is_test_device")
+
+  // Quarantine = device is locked into the field app (KIOSK) until released
+  isQuarantined    Boolean   @default(false) @map("is_quarantined")
+  quarantinedAt    DateTime? @map("quarantined_at")
+  quarantineReason String?   @map("quarantine_reason")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  applications     DeviceApplications[]
+  commands         DeviceCommands[]
+  securityEvents   SecurityEvents[]
+  locations        DeviceLocations[]
+  enrollmentTokens EnrollmentTokens[]
+
+  @@index([orgId, status])
+  @@index([orgId, provider])
+  @@index([orgId, isQuarantined])
+  @@index([policyId])
+  @@index([employeeCode])
+  @@map("devices")
+}
+
+/// Installed apps as last reported by the device (AMAPI applicationReports).
+model DeviceApplications {
+  id Int @id @default(autoincrement())
+
+  deviceId   Int     @map("device_id")
+  deviceInfo Devices @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  packageName String  @map("package_name")
+  displayName String? @map("display_name")
+  versionName String? @map("version_name")
+  versionCode Int?    @map("version_code")
+  state       String? // INSTALLED | REMOVED
+  source      String? // APPLICATION_SOURCE_UNSPECIFIED | SYSTEM_APP_FACTORY_VERSION | INSTALLED_FROM_PLAY_STORE ...
+
+  reportedAt DateTime @default(now()) @map("reported_at")
+
+  @@unique([deviceId, packageName])
+  @@map("device_applications")
+}
+
+model EnrollmentTokens {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  orgId   Int           @map("org_id")
+  orgInfo Organizations @relation(fields: [orgId], references: [id])
+
+  policyId   Int      @map("policy_id")
+  policyInfo Policies @relation(fields: [policyId], references: [id])
+
+  // Each token is pre-bound to the Devices row it will enroll.
+  deviceId   Int     @map("device_id")
+  deviceInfo Devices @relation(fields: [deviceId], references: [id])
+
+  provider DeviceProvider @default(AMAPI)
+
+  amapiName String?               @unique @map("amapi_name") // AMAPI tokens only
+  value     String                @unique // AMAPI token value · AGENT enrollment code (XXXX-XXXX-XXXX)
+  qrCode    String?               @map("qr_code") @db.Text // provisioning JSON; null for an AGENT token when the agent APK is not configured
+  expiresAt DateTime              @map("expires_at")
+  status    EnrollmentTokenStatus @default(ACTIVE)
+  usedAt    DateTime?             @map("used_at")
+
+  createdById   Int?   @map("created_by_id")
+  createdByInfo Users? @relation(name: "enrollmentTokenCreatedBy", fields: [createdById], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([orgId, status])
+  @@map("enrollment_tokens")
+}
+
+model DeviceCommands {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  deviceId   Int     @map("device_id")
+  deviceInfo Devices @relation(fields: [deviceId], references: [id])
+
+  type          DeviceCommandType
+  payload       Json?
+  status        DeviceCommandStatus @default(PENDING)
+  operationName String?             @unique @map("operation_name") // AMAPI long-running operation
+  errorMessage  String?             @map("error_message")
+  completedAt   DateTime?           @map("completed_at")
+
+  issuedById   Int?   @map("issued_by_id")
+  issuedByInfo Users? @relation(name: "deviceCommandIssuedBy", fields: [issuedById], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([deviceId, createdAt])
+  @@map("device_commands")
+}
+
+// ─── Security / anti-spoofing ────────────────────────────
+
+model SecurityEvents {
+  id  Int    @id @default(autoincrement())
+  uid String @unique
+
+  orgId   Int           @map("org_id")
+  orgInfo Organizations @relation(fields: [orgId], references: [id])
+
+  deviceId   Int     @map("device_id")
+  deviceInfo Devices @relation(fields: [deviceId], references: [id])
+
+  type        SecurityEventType
+  source      SecurityEventSource
+  severity    SecurityEventSeverity @default(MEDIUM)
+  details     Json?
+  actionTaken SecurityAction        @default(NONE) @map("action_taken")
+
+  isResolved     Boolean   @default(false) @map("is_resolved")
+  resolvedAt     DateTime? @map("resolved_at")
+  resolutionNote String?   @map("resolution_note")
+  resolvedById   Int?      @map("resolved_by_id")
+  resolvedByInfo Users?    @relation(name: "securityEventResolvedBy", fields: [resolvedById], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([orgId, createdAt])
+  @@index([deviceId, type, createdAt])
+  @@map("security_events")
+}
+
+/// High-volume table — BigInt PK on purpose.
+model DeviceLocations {
+  id BigInt @id @default(autoincrement())
+
+  deviceId   Int     @map("device_id")
+  deviceInfo Devices @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  latitude   Float
+  longitude  Float
+  accuracy   Float?
+  speed      Float? // m/s as reported by the device
+  isMocked   Boolean  @default(false) @map("is_mocked")
+  isFlagged  Boolean  @default(false) @map("is_flagged") // failed a plausibility check
+  recordedAt DateTime @map("recorded_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([deviceId, recordedAt])
+  @@map("device_locations")
+}
+
+// ─── Google notifications (Pub/Sub) ──────────────────────
+
+/// Every Pub/Sub message we received — used for de-duplication and debugging.
+model AmapiNotifications {
+  id Int @id @default(autoincrement())
+
+  messageId        String    @unique @map("message_id")
+  notificationType String    @map("notification_type") // ENROLLMENT | STATUS_REPORT | COMMAND | USAGE_LOGS | test
+  resourceName     String?   @map("resource_name")
+  payload          Json?
+  processedAt      DateTime? @map("processed_at")
+  errorMessage     String?   @map("error_message")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([notificationType, createdAt])
+  @@map("amapi_notifications")
+}

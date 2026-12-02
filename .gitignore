@@ -1,0 +1,30 @@
+node_modules/
+dist/
+
+# Env files — populated env files stay local; only the example is committed
+configs/.env.development
+configs/.env.staging
+configs/.env.production
+configs/.env.test
+
+# Google service-account keys — NEVER commit
+keys/*
+!keys/.gitkeep
+
+*.js.map
+*.d.ts
+*.tsbuildinfo
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+.claude/.session/
+
+logs/
+/public

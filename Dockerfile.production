@@ -1,0 +1,39 @@
+FROM node:22-alpine AS build
+
+ENV TZ=Asia/Dhaka
+
+WORKDIR /app
+
+RUN apk add --no-cache openssl
+
+COPY package*.json ./
+COPY tsconfig*.json ./
+RUN npm ci --prefer-offline
+
+COPY . .
+
+RUN npm run prisma:generate
+RUN npm run build
+
+
+
+FROM node:22-alpine AS deployment
+
+ENV NODE_ENV=production
+ENV TZ=Asia/Dhaka
+
+WORKDIR /app
+
+RUN apk add --no-cache openssl
+
+COPY package*.json ./
+COPY tsconfig*.json ./
+RUN npm ci --omit=dev --prefer-offline
+
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/prisma ./prisma
+COPY --from=build /app/node_modules ./node_modules
+
+# Config comes from the container env, not a .env file.
+# Mount the Google service-account key and point GOOGLE_APPLICATION_CREDENTIALS at it.
+CMD ["node", "dist/main.js"]
